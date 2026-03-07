@@ -480,16 +480,16 @@ void checkIncomingLoRaData() {
       } else if (loraData.startsWith("DEVSTATE:")) {
         // Device state report from transmitter (response to GETSTATE command)
         String stateData = loraData.substring(9);  // After "DEVSTATE:"
-        int f1=0, f2=0, f3=0, ht=0, dh=0, tk=0;
-        sscanf(stateData.c_str(), "FAN1=%d,FAN2=%d,FAN3=%d,HEATER=%d,DEHUM=%d,TANK=%d",
-               &f1, &f2, &f3, &ht, &dh, &tk);
+        int f1=0, f2=0, dp=0, ht=0, dh=0, tk=0;
+        sscanf(stateData.c_str(), "FAN1=%d,FAN2=%d,DEHUM_PSU=%d,HEATER=%d,DEHUM=%d,TANK=%d",
+               &f1, &f2, &dp, &ht, &dh, &tk);
 
         char buf[256];
         snprintf(buf, sizeof(buf),
-          "{\"type\":\"devstate\",\"fan1\":%s,\"fan2\":%s,\"fan3\":%s,"
+          "{\"type\":\"devstate\",\"fan1\":%s,\"fan2\":%s,\"dehum_psu\":%s,"
           "\"heater\":%s,\"dehum\":%s,\"tank_full\":%s,"
           "\"timestamp\":%lu,\"rssi\":%.1f,\"snr\":%.1f}",
-          f1 ? "true" : "false", f2 ? "true" : "false", f3 ? "true" : "false",
+          f1 ? "true" : "false", f2 ? "true" : "false", dp ? "true" : "false",
           ht ? "true" : "false", dh ? "true" : "false", tk ? "true" : "false",
           millis() / 1000, rssi, snr);
         Serial.println(buf);

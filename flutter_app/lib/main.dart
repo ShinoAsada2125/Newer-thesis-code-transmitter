@@ -101,7 +101,7 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
 
   final List<String> _log = [];
   bool heaterOn = false, dehumOn = false;  // Heater & dehum start OFF (matches transmitter)
-  bool fan1On = true, fan2On = true, fan3On = true;  // Fans start ON (matches transmitter)
+  bool fan1On = true, fan2On = true, dehumPsuOn = true;  // Fans & dehum PSU start ON (matches transmitter)
   bool _tankFull = false, _masterOn = false;
   String _messageBuffer = '';
   late AnimationController _pulseController;
@@ -510,7 +510,7 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
               setState(() {
                 fan1On = m['fan1'] == true;
                 fan2On = m['fan2'] == true;
-                fan3On = m['fan3'] == true;
+                dehumPsuOn = m['dehum_psu'] == true;
                 // Short-lived guard: ignore devstate heater=false for 30s
                 // after schedule send (prevents stale GETSTATE overwrite)
                 if (!guarded || m['heater'] == true) {
@@ -519,7 +519,7 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
                 dehumOn = m['dehum'] == true;
                 _tankFull = m['tank_full'] == true;
                 sensor['tank_full'] = _tankFull;
-                _masterOn = fan1On && fan2On && fan3On && heaterOn && dehumOn;
+                _masterOn = fan1On && fan2On && dehumPsuOn && heaterOn && dehumOn;
               });
               if (m['tank_full'] == true) _applyTankFullState(true);
               _logAdd('Device states synced');
@@ -587,11 +587,11 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
       _tankFull = isFull;
       sensor['tank_full'] = isFull;
       if (isFull) {
-        fan1On = false; fan2On = false; fan3On = false;
+        fan1On = false; fan2On = false; dehumPsuOn = false;
         heaterOn = false; dehumOn = false; _masterOn = false;
       } else {
         // Restore fans + dehum, but NOT heater (heater is schedule-only)
-        fan1On = true; fan2On = true; fan3On = true;
+        fan1On = true; fan2On = true; dehumPsuOn = true;
         dehumOn = true;
         _masterOn = false;  // Not all devices are on (heater stays off)
       }
@@ -615,6 +615,53 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
     });
   }
 
+  // Dehum PSU toggle with safety confirmation
+  void _toggleDehumPsu() {
+    if (_tankFull || !_connected) return;
+    _showDehumPsuWarning(() {
+      _toggleDevice('DEHUM_PSU', dehumPsuOn, (v) => dehumPsuOn = v);
+    });
+  }
+
+  void _showDehumPsuWarning(VoidCallback onConfirm) {
+    final turningOn = !dehumPsuOn;
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _card,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(children: [
+          Icon(Icons.electrical_services_rounded, color: AppColors.amber, size: 24),
+          const SizedBox(width: 8),
+          Expanded(child: Text(turningOn ? 'Enable Power Source' : 'Disable Power Source',
+            style: TextStyle(color: _textPrimary, fontSize: 18, fontWeight: FontWeight.w700))),
+        ]),
+        content: Text(
+          turningOn
+            ? 'You are about to enable the dehumidifier\'s main power source. '
+              'Please ensure the unit is ready for operation before proceeding.'
+            : 'You are about to disable the dehumidifier\'s main power source. '
+              'This will cut power to the dehumidifier and it will stop operating.',
+          style: TextStyle(color: _textSecondary, fontSize: 14),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Cancel', style: TextStyle(color: _textSecondary)),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              onConfirm();
+            },
+            child: Text(turningOn ? 'Enable' : 'Disable',
+              style: TextStyle(color: AppColors.amber, fontWeight: FontWeight.w700)),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<bool> _sendCommand(String cmd) async {
     if (!_connected || _deviceId == null) { _logAdd('Not connected'); return false; }
     if (cmd.isEmpty) return false;
@@ -635,10 +682,10 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
     String action = _masterOn ? 'ON' : 'OFF';
     _sendCommand('FAN1:$action');
     Future.delayed(const Duration(milliseconds: 200), () => _sendCommand('FAN2:$action'));
-    Future.delayed(const Duration(milliseconds: 400), () => _sendCommand('FAN3:$action'));
+    Future.delayed(const Duration(milliseconds: 400), () => _sendCommand('DEHUM_PSU:$action'));
     Future.delayed(const Duration(milliseconds: 600), () => _sendCommand('HEATER:$action'));
     Future.delayed(const Duration(milliseconds: 800), () => _sendCommand('DEHUM:$action'));
-    setState(() { fan1On = _masterOn; fan2On = _masterOn; fan3On = _masterOn; heaterOn = _masterOn; dehumOn = _masterOn; });
+    setState(() { fan1On = _masterOn; fan2On = _masterOn; dehumPsuOn = _masterOn; heaterOn = _masterOn; dehumOn = _masterOn; });
   }
 
   void _logAdd(String s) {
@@ -877,9 +924,9 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
       const SizedBox(width: 6),
       Expanded(child: _qToggle('FAN2', fan2On, Icons.air_rounded, () => _toggleDevice('FAN2', fan2On, (v) => fan2On = v))),
       const SizedBox(width: 6),
-      Expanded(child: _qToggle('FAN3', fan3On, Icons.air_rounded, () => _toggleDevice('FAN3', fan3On, (v) => fan3On = v))),
-      const SizedBox(width: 6),
       Expanded(child: _qToggle('HTR', heaterOn, Icons.local_fire_department_rounded, _toggleHeater)),
+      const SizedBox(width: 6),
+      Expanded(child: _qToggle('PSU', dehumPsuOn, Icons.electrical_services_rounded, _toggleDehumPsu)),
       const SizedBox(width: 6),
       Expanded(child: _qToggle('DHM', dehumOn, Icons.opacity_rounded, () => _toggleDevice('DEHUM', dehumOn, (v) => dehumOn = v))),
     ]);
@@ -1004,12 +1051,14 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
         Expanded(child: _devCard('FAN 1', fan1On, Icons.air_rounded, Colors.teal, () => _toggleDevice('FAN1', fan1On, (v) => fan1On = v))),
         const SizedBox(width: 10),
         Expanded(child: _devCard('FAN 2', fan2On, Icons.air_rounded, Colors.teal, () => _toggleDevice('FAN2', fan2On, (v) => fan2On = v))),
-        const SizedBox(width: 10),
-        Expanded(child: _devCard('FAN 3', fan3On, Icons.air_rounded, Colors.teal, () => _toggleDevice('FAN3', fan3On, (v) => fan3On = v))),
       ]),
       const SizedBox(height: 10),
+      // Heater full-width
+      _devCard('HEATER', heaterOn, Icons.local_fire_department_rounded, Colors.orange, _toggleHeater),
+      const SizedBox(height: 10),
+      // Dehum PSU + Dehum row
       Row(children: [
-        Expanded(child: _devCard('HEATER', heaterOn, Icons.local_fire_department_rounded, Colors.orange, _toggleHeater)),
+        Expanded(child: _devCard('DEHUM PSU', dehumPsuOn, Icons.electrical_services_rounded, Colors.teal, _toggleDehumPsu)),
         const SizedBox(width: 10),
         Expanded(child: _devCard('DEHUM', dehumOn, Icons.opacity_rounded, Colors.blue, () => _toggleDevice('DEHUM', dehumOn, (v) => dehumOn = v))),
       ]),
