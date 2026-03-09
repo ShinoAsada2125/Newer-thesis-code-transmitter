@@ -444,7 +444,9 @@ void loop() {
   }
   
   // HEATER AUTO-OFF: Check if 2-hour run duration has elapsed
-  if (heaterAutoOffStart > 0 && (currentTime - heaterAutoOffStart >= HEATER_RUN_DURATION)) {
+  // Guard: currentTime >= heaterAutoOffStart prevents unsigned underflow when
+  // heaterAutoOffStart was set via millis() AFTER currentTime was captured at loop top
+  if (heaterAutoOffStart > 0 && currentTime >= heaterAutoOffStart && (currentTime - heaterAutoOffStart >= HEATER_RUN_DURATION)) {
     Serial.println("\n⏰ HEATER AUTO-OFF: 2-hour timer expired");
     setExpanderPin(EXP_HEATER_PIN, false);  // Turn heater OFF
     heaterAutoOffStart = 0;  // Reset timer
