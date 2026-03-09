@@ -81,7 +81,7 @@ OTHER ADJUSTABLE PARAMETER(s):
 #define PCF8575_ADDR   0x20    // I2C address of expander
 #define EXP_FAN1_PIN   0       // Intake fan
 #define EXP_FAN2_PIN   1       // Circulation fan
-#define EXP_FAN3_PIN   2       // Condenser fan
+#define EXP_DEHUM_PSU_PIN 2    // Dehumidifier power source
 #define EXP_HEATER_PIN 3       // Heater relay
 
 // ================================================================================
@@ -238,9 +238,9 @@ struct DeviceMap { const char* name; DeviceType type; int gpio; uint8_t expAddr;
 // Hardcoded mapping - edit and reflash to change mappings
 DeviceMap deviceMap[] = {
   {"HEATER", DT_EXPANDER, 0, PCF8575_ADDR, EXP_HEATER_PIN, true},
-  {"FAN1",   DT_EXPANDER, 0, PCF8575_ADDR, EXP_FAN1_PIN,   true},
-  {"FAN2",   DT_EXPANDER, 0, PCF8575_ADDR, EXP_FAN2_PIN,   true},
-  {"FAN3",   DT_EXPANDER, 0, PCF8575_ADDR, EXP_FAN3_PIN,   true},
+  {"FAN1",      DT_EXPANDER, 0, PCF8575_ADDR, EXP_FAN1_PIN,      true},
+  {"FAN2",      DT_EXPANDER, 0, PCF8575_ADDR, EXP_FAN2_PIN,      true},
+  {"DEHUM_PSU", DT_EXPANDER, 0, PCF8575_ADDR, EXP_DEHUM_PSU_PIN, true},
   {"DEHUM",  DT_SERVO,    SERVO_PIN, 0,    0,               true},
 };
 const int deviceMapCount = sizeof(deviceMap)/sizeof(deviceMap[0]);
@@ -355,8 +355,8 @@ void setup() {
   // Immediately turn fans ON (heater stays OFF)
   pcf8575.digitalWrite(EXP_FAN1_PIN, HIGH);
   pcf8575.digitalWrite(EXP_FAN2_PIN, HIGH);
-  pcf8575.digitalWrite(EXP_FAN3_PIN, HIGH);
-  Serial.println("   ✓ All pins configured (Fans ON, Heater OFF)");
+  pcf8575.digitalWrite(EXP_DEHUM_PSU_PIN, HIGH);
+  Serial.println("   ✓ All pins configured (Fans ON, Dehum PSU ON, Heater OFF)");
 
   // Diagnostic blink test on pin 0
   Serial.println("\n🔍 Running diagnostic test on pin 0...");
@@ -374,11 +374,11 @@ void setup() {
   for (int i = 0; i < 16; i++) {
     pcf8575.digitalWrite(i, LOW);  // All OFF first
   }
-  pcf8575.digitalWrite(EXP_FAN1_PIN, HIGH);   // Fan 1 ON
-  pcf8575.digitalWrite(EXP_FAN2_PIN, HIGH);   // Fan 2 ON
-  pcf8575.digitalWrite(EXP_FAN3_PIN, HIGH);   // Fan 3 ON
+  pcf8575.digitalWrite(EXP_FAN1_PIN, HIGH);       // Fan 1 ON
+  pcf8575.digitalWrite(EXP_FAN2_PIN, HIGH);       // Fan 2 ON
+  pcf8575.digitalWrite(EXP_DEHUM_PSU_PIN, HIGH);  // Dehum PSU ON
   // Heater pin stays LOW (OFF)
-  Serial.println("   ✓ Startup: Fans ON, Heater OFF");
+  Serial.println("   ✓ Startup: Fans ON, Dehum PSU ON, Heater OFF");
 }
 
 // ================================================================================
@@ -444,7 +444,9 @@ void loop() {
   }
   
   // HEATER AUTO-OFF: Check if 2-hour run duration has elapsed
-  if (heaterAutoOffStart > 0 && (currentTime - heaterAutoOffStart >= HEATER_RUN_DURATION)) {
+  // Guard: currentTime >= heaterAutoOffStart prevents unsigned underflow when
+  // heaterAutoOffStart was set via millis() AFTER currentTime was captured at loop top
+  if (heaterAutoOffStart > 0 && currentTime >= heaterAutoOffStart && (currentTime - heaterAutoOffStart >= HEATER_RUN_DURATION)) {
     Serial.println("\n⏰ HEATER AUTO-OFF: 2-hour timer expired");
     setExpanderPin(EXP_HEATER_PIN, false);  // Turn heater OFF
     heaterAutoOffStart = 0;  // Reset timer
@@ -1049,15 +1051,15 @@ bool executeCommand(String cmd) {
 
     // Read actual PCF8575 pin states
     uint8_t onLevel = PCF_ACTIVE_LOW ? LOW : HIGH;
-    bool fan1  = (pcf8575.digitalRead(EXP_FAN1_PIN)   == onLevel);
-    bool fan2  = (pcf8575.digitalRead(EXP_FAN2_PIN)   == onLevel);
-    bool fan3  = (pcf8575.digitalRead(EXP_FAN3_PIN)   == onLevel);
-    bool heater = (pcf8575.digitalRead(EXP_HEATER_PIN) == onLevel);
+    bool fan1  = (pcf8575.digitalRead(EXP_FAN1_PIN)       == onLevel);
+    bool fan2  = (pcf8575.digitalRead(EXP_FAN2_PIN)       == onLevel);
+    bool dpsu  = (pcf8575.digitalRead(EXP_DEHUM_PSU_PIN)  == onLevel);
+    bool heater = (pcf8575.digitalRead(EXP_HEATER_PIN)     == onLevel);
 
     char stateBuf[128];
     snprintf(stateBuf, sizeof(stateBuf),
-      "DEVSTATE:FAN1=%d,FAN2=%d,FAN3=%d,HEATER=%d,DEHUM=%d,TANK=%d",
-      fan1 ? 1 : 0, fan2 ? 1 : 0, fan3 ? 1 : 0, heater ? 1 : 0,
+      "DEVSTATE:FAN1=%d,FAN2=%d,DEHUM_PSU=%d,HEATER=%d,DEHUM=%d,TANK=%d",
+      fan1 ? 1 : 0, fan2 ? 1 : 0, dpsu ? 1 : 0, heater ? 1 : 0,
       dehumidifierOn ? 1 : 0, isTankFull ? 1 : 0);
 
     if (loraInitialized) {
