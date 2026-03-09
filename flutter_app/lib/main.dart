@@ -580,9 +580,10 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
     }
     if (_messageBuffer.length > 500) { _messageBuffer = ''; }
   }
-  // Centralized tank-full state handler (prevents duplicate logic)
+  // Centralized tank-full state handler (only acts on state TRANSITIONS)
   void _applyTankFullState(bool isFull) {
-    if (isFull && !_tankFull) _showTankFullNotification();
+    if (isFull == _tankFull) return; // No change — skip to avoid overwriting manual toggles
+    if (isFull) _showTankFullNotification();
     setState(() {
       _tankFull = isFull;
       sensor['tank_full'] = isFull;
@@ -610,7 +611,10 @@ class _DashboardPageState extends State<DashboardPage> with TickerProviderStateM
   void _toggleHeater() {
     if (_tankFull || !_connected) return;
     _showHeaterAdvisory(() {
-      _heaterDevstateGuardUntil = null; // Clear schedule guard on manual toggle
+      // Guard for 30s: ignore devstate heater=false so a stale GETSTATE
+      // response can't overwrite this manual toggle before the command
+      // reaches the transmitter via BLE → LoRa (~10-15s round trip)
+      _heaterDevstateGuardUntil = DateTime.now().add(const Duration(seconds: 30));
       _toggleDevice('HEATER', heaterOn, (v) => heaterOn = v);
     });
   }
