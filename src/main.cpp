@@ -106,7 +106,7 @@ const unsigned long SENSOR_READ_INTERVAL = 2000;    // 2 seconds - Read AHT20 & 
 #if DEBUG_TX_TEST
 const unsigned long LORA_TX_INTERVAL = 5000;       // 5 seconds for debug testing
 #else
-const unsigned long LORA_TX_INTERVAL = 10000;       // 10 seconds - Transmit via LoRa
+const unsigned long LORA_TX_INTERVAL = 5000;        // 5 seconds - Transmit via LoRa
 #endif
                                                     // For 1 hour: 3600000
 const unsigned long DISPLAY_UPDATE_INTERVAL = 1000; // 1 second - Update LCD
@@ -167,7 +167,7 @@ unsigned long lastCommandTime = 0;
 // Command deduplication (receiver sends each command twice for reliability)
 String lastExecutedCommand = "";
 unsigned long lastExecutedTime = 0;
-const unsigned long DEDUP_WINDOW_MS = 15000;  // Ignore same command within 15 seconds (covers receiver 5x2s send pattern)
+const unsigned long DEDUP_WINDOW_MS = 5000;   // Ignore same command within 5 seconds (covers receiver 3x1s send pattern)
 
 // Tank state variables
 bool isTankFull = false; // True when float sensor is LOW (tank full)
@@ -941,11 +941,20 @@ void sendLoRaData() {
 }
 
 String createLoRaPacket() {
-  // Format: "T1,H1,T2,H2,VOL,TANK" (TANK: 1=Full, 0=Not Full)
-  char buf[64];
-  snprintf(buf, sizeof(buf), "%.1f,%.1f,%.1f,%.1f,%.1f,%d",
+  // Format: "T1,H1,T2,H2,VOL,TANK,F1,F2,DP,HT,DH" (11 fields)
+  // Read actual PCF8575 pin states for device status
+  uint8_t onLevel = PCF_ACTIVE_LOW ? LOW : HIGH;
+  int f1 = (pcf8575.digitalRead(EXP_FAN1_PIN) == onLevel) ? 1 : 0;
+  int f2 = (pcf8575.digitalRead(EXP_FAN2_PIN) == onLevel) ? 1 : 0;
+  int dp = (pcf8575.digitalRead(EXP_DEHUM_PSU_PIN) == onLevel) ? 1 : 0;
+  int ht = (pcf8575.digitalRead(EXP_HEATER_PIN) == onLevel) ? 1 : 0;
+  int dh = dehumidifierOn ? 1 : 0;
+
+  char buf[96];
+  snprintf(buf, sizeof(buf), "%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%d",
            temperature, humidity, temperature2, humidity2,
-           water_volume_liters, isTankFull ? 1 : 0);
+           water_volume_liters, isTankFull ? 1 : 0,
+           f1, f2, dp, ht, dh);
   return String(buf);
 }
 
