@@ -186,7 +186,7 @@ unsigned long lastStatusPrintTime = 0;
 // Dehumidifier state tracking
 bool dehumidifierOn = false;
 
-// Heater 2-hour auto-off timer (started by app's scheduled 10 AM command)
+// Heater 2-hour auto-off timer (started by app's scheduled 2 AM / 4 PM command)
 unsigned long heaterAutoOffStart = 0;     // millis() when heater was turned ON (0 = inactive)
 const unsigned long HEATER_RUN_DURATION = 7200000;  // 2 hours in ms (2 * 60 * 60 * 1000)
 
@@ -605,7 +605,7 @@ void updateSafetyControl() {
     lcd.setCursor(0, 0);
     lcd.print("TANK OK - RESTORING");
     
-    // Turn ON PCF8575 expander devices — SKIP HEATER (heater only turns on via 10 AM schedule)
+    // Turn ON PCF8575 expander devices — SKIP HEATER (heater only turns on via 2 AM / 4 PM schedule)
     for (int i = 0; i < deviceMapCount; i++) {
       if (deviceMap[i].type == DT_EXPANDER && deviceMap[i].expPin != EXP_HEATER_PIN) {
         setExpanderPin(deviceMap[i].expPin, true);  // Turn ON
