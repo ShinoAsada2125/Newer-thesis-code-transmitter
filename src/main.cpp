@@ -338,9 +338,9 @@ void setup() {
   // Initialize Float Sensor pin
   pinMode(FLOAT_SENSOR_PIN, INPUT_PULLUP);
   Serial.println("✓ Float sensor initialized (INPUT_PULLUP)");
-  // Dehumidifier starts OFF at boot (safe default - no servo press)
+  // Dehumidifier state starts false — will be set true after boot servo press below
   dehumidifierOn = false;
-  Serial.println("✓ Dehumidifier initialized to OFF (safe default)");
+  Serial.println("✓ Dehumidifier state initialized to OFF (servo press pending after PSU ON)");
 
   // ── PCF8575 I/O Expander Initialization ──
   Serial.println("\n📟 Initializing PCF8575 I/O Expander...");
@@ -379,6 +379,28 @@ void setup() {
   pcf8575.digitalWrite(EXP_DEHUM_PSU_PIN, HIGH);  // Dehum PSU ON
   // Heater pin stays LOW (OFF)
   Serial.println("   ✓ Startup: Fans ON, Dehum PSU ON, Heater OFF");
+
+  // ── Boot: Activate dehumidifier via servo ──
+  // Power was cut → dehumidifier physical button always resets to OFF.
+  // Skip if tank is already full — emergency shutdown will keep everything OFF.
+  if (digitalRead(FLOAT_SENSOR_PIN) == LOW) {
+    Serial.println("\n⚠️ Tank FULL at boot — skipping dehumidifier activation");
+    dehumidifierOn = false;
+  } else {
+    Serial.println("\n🔄 Boot servo press: activating dehumidifier...");
+    delay(800);  // Let DEHUM_PSU hardware finish powering up
+    dehumServo.attach(SERVO_PIN);
+    delay(50);   // Let servo attach settle
+    dehumServo.write(SERVO_PRESS_ANGLE);
+    Serial.printf("   Servo -> %d° (PRESS)\n", SERVO_PRESS_ANGLE);
+    delay(500);  // Hold press
+    dehumServo.write(SERVO_REST_ANGLE);
+    Serial.printf("   Servo -> %d° (REST)\n", SERVO_REST_ANGLE);
+    delay(100);
+    dehumServo.detach();
+    dehumidifierOn = true;  // Reflect ON state for DEVSTATE reports and safety logic
+    Serial.println("   ✅ Boot servo press complete — dehumidifier ON");
+  }
 }
 
 // ================================================================================
