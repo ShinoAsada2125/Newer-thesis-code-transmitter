@@ -48,6 +48,7 @@ OTHER ADJUSTABLE PARAMETER(s):
 #include <LiquidCrystal_I2C.h>
 #include <RadioLib.h>
 #include <PCF8575.h> 
+#include <RTClib.h>
 
 // ================================================================================
 // SECTION 1: HARDWARE PIN CONFIGURATION (Change if wiring differs)
@@ -94,9 +95,10 @@ OTHER ADJUSTABLE PARAMETER(s):
 // ================================================================================
 // SECTION 3: TANK DIMENSIONS (Customize for your tank!)
 // ================================================================================
-const float TANK_WIDTH_CM = 20.0;    // Interior width in cm
-const float TANK_LENGTH_CM = 30.0;   // Interior length in cm
-const float TANK_HEIGHT_CM = 40.0;   // Total height in cm
+const float TANK_WIDTH_CM = 19;    // Interior width in cm
+const float TANK_LENGTH_CM = 27;   // Interior length in cm
+const float TANK_HEIGHT_CM = 16.0;   // Total height in cm
+const float VOLUME_CALIBRATION_L = -0.10; // Constant correction to remove +100mL bias (clamped later)
 
 // ================================================================================
 // SECTION 4: TIMING PARAMETERS (Easily adjustable - all in milliseconds)
@@ -143,6 +145,7 @@ LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS); // 20x4 LCD display
 Module mod = Module(LORA_CS, LORA_DIO0, LORA_RST);
 SX1278 radio = SX1278(&mod);  // LoRa radio module
 PCF8575 pcf8575(PCF8575_ADDR); // PCF8575 I/O expander
+RTC_DS3231 rtc;                // DS3231 RTC module (on Wire bus: SDA=21, SCL=22)
 // ================================================================================
 // SECTION 8: SENSOR DATA VARIABLES
 // ================================================================================
@@ -151,7 +154,6 @@ float humidity = 0;             // Current humidity in %
 float distance_cm = 0;          // Ultrasonic distance in cm
 float water_level_cm = 0;       // Water level in tank (cm)
 float water_volume_liters = 0;  // Water volume in liters
-float water_percentage = 0;     // Water level percentage (0-100%)
 float temperature2 = 0;       // Second sensor temperature
 float humidity2 = 0;          // Second sensor humidity
 // ================================================================================
@@ -186,9 +188,13 @@ unsigned long lastStatusPrintTime = 0;
 // Dehumidifier state tracking
 bool dehumidifierOn = false;
 
-// Heater 2-hour auto-off timer (started by app's scheduled 2 AM / 4 PM command)
-unsigned long heaterAutoOffStart = 0;     // millis() when heater was turned ON (0 = inactive)
-const unsigned long HEATER_RUN_DURATION = 7200000;  // 2 hours in ms (2 * 60 * 60 * 1000)
+// Heater 2-hour auto-off timer (RTC-based — immune to millis() drift/overflow)
+uint32_t heaterOnUnixTime = 0;            // RTC unix timestamp when heater turned ON (0 = inactive)
+const uint32_t HEATER_RUN_SECONDS = 7200; // 2 hours in seconds (2 * 60 * 60)
+
+// RTC DS3231 state
+bool rtcInitialized = false;              // RTC module initialization status
+bool rtcFailsafeTriggered = false;        // Prevents re-triggering within the same minute
 
 // LoRa status tracking
 bool loraInitialized = false;       // LoRa module initialization status
@@ -223,12 +229,13 @@ void sendCommandFeedback(String cmd, bool success, String reason);
 void emergencyShutdownAll();
 void updateSafetyControl();
 void setExpanderPin(uint8_t pin, bool on);
+void checkRTCHeaterSchedule();
 
 // Servo for dehumidifier
 #define SERVO_PIN 25
 Servo dehumServo;
 const int SERVO_REST_ANGLE = 0;
-const int SERVO_PRESS_ANGLE = 60; // degrees - adjust as needed
+const int SERVO_PRESS_ANGLE = 90; // degrees - adjust as needed
 
 // Device mapping
 const bool PCF_ACTIVE_LOW = false; // Your LEDs/relays are active-HIGH
@@ -303,6 +310,28 @@ void setup() {
     showSystemStatus("AHT20-2: OK", 2);
   }
 
+  // Initialize DS3231 RTC module (on Wire bus: SDA=21, SCL=22)
+  Serial.println("\nInitializing DS3231 RTC...");
+  if (rtc.begin()) {
+    rtcInitialized = true;
+
+    // Check if RTC lost power and warn
+    if (rtc.lostPower()) {
+      Serial.println("⚠️ WARNING: RTC lost power! Time may be incorrect.");
+      Serial.println("   Please re-set the time via serial or re-flash.");
+    }
+
+    DateTime now = rtc.now();
+    Serial.println("✓ DS3231 RTC initialized");
+    Serial.printf("  Current RTC Time: %04d-%02d-%02d %02d:%02d:%02d\n",
+                  now.year(), now.month(), now.day(),
+                  now.hour(), now.minute(), now.second());
+    showSystemStatus("RTC: OK", 3);
+  } else {
+    Serial.println("❌ ERROR: DS3231 RTC not found on I2C bus!");
+    Serial.println("   Heater schedule failsafe will be DISABLED.");
+    showSystemStatus("RTC: FAIL", 3);
+  }
 
   // Initialize LoRa radio module
   Serial.println("\nInitializing LoRa radio module...");
@@ -465,33 +494,40 @@ void loop() {
     // DO NOT block the loop - let other tasks continue!
   }
   
-  // HEATER AUTO-OFF: Check if 2-hour run duration has elapsed
-  // Guard: currentTime >= heaterAutoOffStart prevents unsigned underflow when
-  // heaterAutoOffStart was set via millis() AFTER currentTime was captured at loop top
-  if (heaterAutoOffStart > 0 && currentTime >= heaterAutoOffStart && (currentTime - heaterAutoOffStart >= HEATER_RUN_DURATION)) {
-    Serial.println("\n⏰ HEATER AUTO-OFF: 2-hour timer expired");
-    setExpanderPin(EXP_HEATER_PIN, false);  // Turn heater OFF
-    heaterAutoOffStart = 0;  // Reset timer
-    Serial.println("   ✅ Heater turned OFF automatically");
-    
-    // Notify app via LoRa (send 3 times with spacing for reliability)
-    if (loraInitialized) {
-      String statusMsg = "STATUS:HEATER_AUTO_OFF";
-      for (int i = 0; i < 3; i++) {
-        radio.transmit(statusMsg);
-        radio.startReceive();
-        if (i < 2) delay(1000);  // 1s spacing between sends
+  // HEATER AUTO-OFF: RTC-based 2-hour timer (immune to millis drift/overflow)
+  if (heaterOnUnixTime > 0 && rtcInitialized) {
+    DateTime now = rtc.now();
+    uint32_t elapsed = now.unixtime() - heaterOnUnixTime;
+    if (elapsed >= HEATER_RUN_SECONDS) {
+      Serial.println("\n⏰ HEATER AUTO-OFF: 2-hour RTC timer expired");
+      Serial.printf("   ON since: %lu | Now: %lu | Elapsed: %lu seconds\n",
+                    heaterOnUnixTime, now.unixtime(), elapsed);
+      setExpanderPin(EXP_HEATER_PIN, false);  // Turn heater OFF
+      heaterOnUnixTime = 0;  // Reset timer
+      Serial.println("   ✅ Heater turned OFF automatically (RTC-based)");
+
+      // Notify app via LoRa (send 3 times with spacing for reliability)
+      if (loraInitialized) {
+        String statusMsg = "STATUS:HEATER_AUTO_OFF";
+        for (int i = 0; i < 3; i++) {
+          radio.transmit(statusMsg);
+          radio.startReceive();
+          if (i < 2) delay(1000);  // 1s spacing between sends
+        }
+        Serial.println("   📤 Sent HEATER_AUTO_OFF status (3x) to app");
       }
-      Serial.println("   📤 Sent HEATER_AUTO_OFF status (3x) to app");
+
+      // Show on LCD
+      lcd.setCursor(0, 3);
+      lcd.print("HTR AUTO-OFF 2hrs ");
     }
-    
-    // Show on LCD
-    lcd.setCursor(0, 3);
-    lcd.print("HTR AUTO-OFF 2hrs ");
   }
 
   // SAFETY FIRST: Check float sensor EVERY loop iteration (not tied to slow sensor reads)
   updateSafetyControl();
+
+  // RTC FAILSAFE: Check if heater needs to be activated by schedule (2:31 AM / 4:31 PM)
+  checkRTCHeaterSchedule();
   
   // Read sensors at specified interval (SENSOR_READ_INTERVAL)
   if (currentTime - lastSensorReadTime >= SENSOR_READ_INTERVAL) {
@@ -561,16 +597,17 @@ void readSensors() {
     if (water_level_cm < 0) water_level_cm = 0;
     if (water_level_cm > TANK_HEIGHT_CM) water_level_cm = TANK_HEIGHT_CM;
     
-    // Calculate water volume and percentage
+    // Calculate water volume
     water_volume_liters = (TANK_WIDTH_CM * TANK_LENGTH_CM * water_level_cm) / 1000.0;
-    water_percentage = (water_level_cm / TANK_HEIGHT_CM) * 100.0;
+    water_volume_liters += VOLUME_CALIBRATION_L; // Apply constant bias correction
+    if (water_volume_liters < 0) water_volume_liters = 0; // Prevent negative at empty
   } else {
     Serial.println("WARNING: Ultrasonic sensor error - no valid readings!");
   }
   
   // Print sensor data to serial monitor for debugging
-  Serial.printf("Temp: %.1f°C | Humid: %.1f%% | Level: %.1fcm (%.1f%%) | Volume: %.2fL\n",
-                temperature, humidity, water_level_cm, water_percentage, water_volume_liters);
+  Serial.printf("Temp: %.1f°C | Humid: %.1f%% | Volume: %.2fL\n",
+                temperature, humidity, water_volume_liters);
 }
 
 // ================================================================================
@@ -708,9 +745,74 @@ void emergencyShutdownAll() {
   delay(150);
   dehumServo.detach();
   dehumidifierOn = false;
-  heaterAutoOffStart = 0;  // Reset heater timer on emergency shutdown
+  heaterOnUnixTime = 0;  // Reset heater timer on emergency shutdown
   
   Serial.println("   ✅ Emergency shutdown complete");
+}
+
+// ================================================================================
+// RTC HEATER SCHEDULE FAILSAFE
+// Checks at 2:31 AM and 4:31 PM — if heater is not ON, activates it automatically.
+// These times are 1 minute after the app's 30-minute scheduling window closes.
+// ================================================================================
+void checkRTCHeaterSchedule() {
+  if (!rtcInitialized) return;
+
+  DateTime now = rtc.now();
+  uint8_t h = now.hour();
+  uint8_t m = now.minute();
+
+  // Failsafe triggers at 2:31 AM and 4:31 PM (16:31)
+  bool isFailsafeTime = (h == 2 && m == 31) || (h == 16 && m == 31);
+
+  if (!isFailsafeTime) {
+    rtcFailsafeTriggered = false;  // Reset flag when outside the trigger minute
+    return;
+  }
+
+  if (rtcFailsafeTriggered) return;  // Already handled this minute
+
+  // Check if heater is already ON (app already activated it — no overlap)
+  uint8_t onLevel = PCF_ACTIVE_LOW ? LOW : HIGH;
+  bool heaterCurrentlyOn = (pcf8575.digitalRead(EXP_HEATER_PIN) == onLevel);
+
+  if (heaterCurrentlyOn) {
+    Serial.printf("\n⏰ RTC %02d:%02d - Heater already ON (app activated), skipping failsafe\n", h, m);
+    rtcFailsafeTriggered = true;
+    return;
+  }
+
+  // Check tank safety
+  if (isTankFull) {
+    Serial.printf("\n⏰ RTC %02d:%02d - Tank FULL, cannot activate heater (failsafe blocked)\n", h, m);
+    rtcFailsafeTriggered = true;
+    return;
+  }
+
+  // === FAILSAFE ACTIVATION: App missed the schedule ===
+  Serial.printf("\n⏰ ══════════════════════════════════════════\n");
+  Serial.printf("⏰ RTC FAILSAFE: %02d:%02d - App missed heater schedule!\n", h, m);
+  Serial.printf("⏰ Activating heater automatically (2-hour timer)\n");
+  Serial.printf("⏰ ══════════════════════════════════════════\n");
+
+  setExpanderPin(EXP_HEATER_PIN, true);
+  heaterOnUnixTime = now.unixtime();  // Start 2-hour RTC-based timer
+  rtcFailsafeTriggered = true;
+
+  // Notify receiver/app via LoRa
+  if (loraInitialized) {
+    String statusMsg = "STATUS:HEATER_RTC_FAILSAFE_ON";
+    for (int i = 0; i < 3; i++) {
+      radio.transmit(statusMsg);
+      radio.startReceive();
+      if (i < 2) delay(1000);
+    }
+    Serial.println("   📤 Sent HEATER_RTC_FAILSAFE_ON status (3x) to app");
+  }
+
+  // Show on LCD
+  lcd.setCursor(0, 3);
+  lcd.print("RTC: HTR ON       ");
 }
 
 // ================================================================================
@@ -750,7 +852,7 @@ void updateDisplay() {
     lcd.print(humidity2, 1);           // Row 3: Humidity value
     lcd.print("%");
   } else {
-    // ===== DISPLAY MODE 2: Water Volume and Level =====
+    // ===== DISPLAY MODE 2: Water Volume =====
     lcd.setCursor(0, 0);
     lcd.print("  WATER VOLUME  ");    // Row 0: Title
     lcd.setCursor(2, 1);
@@ -758,22 +860,9 @@ void updateDisplay() {
     lcd.print(" L");
     
     lcd.setCursor(0, 2);
-    lcd.print("     LEVEL     ");     // Row 2: Title
+    lcd.print("                ");
     lcd.setCursor(2, 3);
-    lcd.print(water_percentage, 1);   // Row 3: Percentage value
-    lcd.print("%");
-    
-    // Visual water level indicator
-    lcd.setCursor(14, 3);
-    if (water_percentage > 80) {
-      lcd.print("[F]");  // Full
-    } else if (water_percentage > 40) {
-      lcd.print("[M]");  // Medium
-    } else if (water_percentage > 10) {
-      lcd.print("[L]");  // Low
-    } else {
-      lcd.print("[E]");  // Empty
-    }
+    lcd.print("                ");
   }
   
   // Display mode indicator (top-right corner)
@@ -900,6 +989,10 @@ void sendLoRaData() {
   lcd.clear();
   showLoraStatusOnLCD("TX...", 0, 1);
   
+  // CRITICAL: Switch to standby before transmit to ensure clean state transition
+  radio.standby();
+  delay(10);  // Let module settle into standby
+  
   // Transmit packet via LoRa
   int state = radio.transmit(packet);
 
@@ -954,6 +1047,18 @@ void sendLoRaData() {
     
     Serial.printf("  Total Errors: %d\n", loraTxErrorCount);
     Serial.println("──────────────────────────\n");
+    
+    // AUTO-RECOVERY: Re-initialize LoRa module after TX timeout
+    // The module may be stuck in an invalid state
+    if (state == RADIOLIB_ERR_TX_TIMEOUT) {
+      Serial.println("  🔄 TX timeout recovery: re-initializing LoRa module...");
+      loraInitialized = initializeLoRa();
+      if (loraInitialized) {
+        Serial.println("  ✅ LoRa re-initialized successfully after TX timeout");
+      } else {
+        Serial.println("  ❌ LoRa re-initialization FAILED");
+      }
+    }
   }
 
   loraTransmitting = false;  // Clear transmission flag
@@ -1157,13 +1262,17 @@ bool executeCommand(String cmd) {
                       deviceName.c_str(), deviceMap[i].expPin, 
                       (val ? "ON" : "OFF"));
         
-        // Heater auto-off timer: start on ON, reset on OFF
+        // Heater auto-off timer: start on ON, reset on OFF (RTC-based)
         if (deviceMap[i].expPin == EXP_HEATER_PIN) {
           if (val == 1) {
-            heaterAutoOffStart = millis();
-            Serial.println("  ⏱️ Heater 2-hour auto-off timer STARTED");
+            if (rtcInitialized) {
+              heaterOnUnixTime = rtc.now().unixtime();
+              Serial.println("  ⏱️ Heater 2-hour auto-off timer STARTED (RTC-based)");
+            } else {
+              Serial.println("  ⚠️ RTC not available — heater ON but no auto-off timer!");
+            }
           } else {
-            heaterAutoOffStart = 0;
+            heaterOnUnixTime = 0;
             Serial.println("  ⏱️ Heater auto-off timer CLEARED");
           }
         }
@@ -1247,6 +1356,20 @@ void printLoraStatusToSerial() {
     
     Serial.println("\n📊 LoRa STATUS REPORT");
     Serial.println("══════════════════════════════");
+    // Print RTC time every 5 seconds for transparency
+    if (rtcInitialized) {
+      DateTime now = rtc.now();
+      Serial.printf("  🕐 RTC Time: %04d-%02d-%02d %02d:%02d:%02d\n",
+                    now.year(), now.month(), now.day(),
+                    now.hour(), now.minute(), now.second());
+      if (heaterOnUnixTime > 0) {
+        uint32_t elapsed = now.unixtime() - heaterOnUnixTime;
+        uint32_t remaining = (elapsed < HEATER_RUN_SECONDS) ? (HEATER_RUN_SECONDS - elapsed) : 0;
+        Serial.printf("  ⏱️ Heater auto-off in: %lu min %lu sec\n", remaining / 60, remaining % 60);
+      }
+    } else {
+      Serial.println("  🕐 RTC: NOT AVAILABLE");
+    }
     Serial.printf("  Module: %s\n", loraInitialized ? "INITIALIZED ✓" : "NOT INITIALIZED ✗");
     Serial.printf("  Current State: %s\n", loraTransmitting ? "TRANSMITTING..." : "IDLE");
     
