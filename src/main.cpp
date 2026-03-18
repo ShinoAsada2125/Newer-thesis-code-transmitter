@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
 ESP32 WATER TANK MONITOR WITH LoRa TRANSMISSION
 ================================================================================
@@ -82,7 +82,7 @@ OTHER ADJUSTABLE PARAMETER(s):
 #define PCF8575_ADDR   0x20    // I2C address of expander
 #define EXP_FAN1_PIN   0       // Intake fan
 #define EXP_FAN2_PIN   1       // Circulation fan
-#define EXP_DEHUM_PSU_PIN 2    // Dehumidifier power source
+#define EXP_COND_PSU_PIN 2    // Condenser power source
 #define EXP_HEATER_PIN 3       // Heater relay
 
 // ================================================================================
@@ -185,12 +185,12 @@ unsigned long lastSensorReadTime = 0;
 unsigned long lastLoRaTxTime = 0;
 unsigned long lastDisplayUpdateTime = 0;
 unsigned long lastStatusPrintTime = 0;
-// Dehumidifier state tracking
-bool dehumidifierOn = false;
+// Condenser state tracking
+bool condenserOn = false;
 
 // Heater 2-hour auto-off timer (RTC-based — immune to millis() drift/overflow)
 uint32_t heaterOnUnixTime = 0;            // RTC unix timestamp when heater turned ON (0 = inactive)
-const uint32_t HEATER_RUN_SECONDS = 7200; // 2 hours in seconds (2 * 60 * 60)
+const uint32_t HEATER_RUN_SECONDS = 10800; // 3 hours in seconds (3 * 60 * 60)
 
 // RTC DS3231 state
 bool rtcInitialized = false;              // RTC module initialization status
@@ -231,11 +231,11 @@ void updateSafetyControl();
 void setExpanderPin(uint8_t pin, bool on);
 void checkRTCHeaterSchedule();
 
-// Servo for dehumidifier
+// Servo for condenser
 #define SERVO_PIN 25
-Servo dehumServo;
-const int SERVO_REST_ANGLE = 0;
-const int SERVO_PRESS_ANGLE = 90; // degrees - adjust as needed
+Servo condServo;
+const int SERVO_REST_ANGLE = 150;
+const int SERVO_PRESS_ANGLE = 0; // degrees - adjust as needed
 
 // Device mapping
 const bool PCF_ACTIVE_LOW = false; // Your LEDs/relays are active-HIGH
@@ -247,8 +247,8 @@ DeviceMap deviceMap[] = {
   {"HEATER", DT_EXPANDER, 0, PCF8575_ADDR, EXP_HEATER_PIN, true},
   {"FAN1",      DT_EXPANDER, 0, PCF8575_ADDR, EXP_FAN1_PIN,      true},
   {"FAN2",      DT_EXPANDER, 0, PCF8575_ADDR, EXP_FAN2_PIN,      true},
-  {"DEHUM_PSU", DT_EXPANDER, 0, PCF8575_ADDR, EXP_DEHUM_PSU_PIN, true},
-  {"DEHUM",  DT_SERVO,    SERVO_PIN, 0,    0,               true},
+  {"COND_PSU", DT_EXPANDER, 0, PCF8575_ADDR, EXP_COND_PSU_PIN, true},
+  {"COND",  DT_SERVO,    SERVO_PIN, 0,    0,               true},
 };
 const int deviceMapCount = sizeof(deviceMap)/sizeof(deviceMap[0]);
 
@@ -367,9 +367,9 @@ void setup() {
   // Initialize Float Sensor pin
   pinMode(FLOAT_SENSOR_PIN, INPUT_PULLUP);
   Serial.println("✓ Float sensor initialized (INPUT_PULLUP)");
-  // Dehumidifier state starts false — will be set true after boot servo press below
-  dehumidifierOn = false;
-  Serial.println("✓ Dehumidifier state initialized to OFF (servo press pending after PSU ON)");
+  // Condenser state starts false — will be set true after boot servo press below
+  condenserOn = false;
+  Serial.println("✓ Condenser state initialized to OFF (servo press pending after PSU ON)");
 
   // ── PCF8575 I/O Expander Initialization ──
   Serial.println("\n📟 Initializing PCF8575 I/O Expander...");
@@ -384,8 +384,8 @@ void setup() {
   // Immediately turn fans ON (heater stays OFF)
   pcf8575.digitalWrite(EXP_FAN1_PIN, HIGH);
   pcf8575.digitalWrite(EXP_FAN2_PIN, HIGH);
-  pcf8575.digitalWrite(EXP_DEHUM_PSU_PIN, HIGH);
-  Serial.println("   ✓ All pins configured (Fans ON, Dehum PSU ON, Heater OFF)");
+  pcf8575.digitalWrite(EXP_COND_PSU_PIN, HIGH);
+  Serial.println("   ✓ All pins configured (Fans ON, Cond PSU ON, Heater OFF)");
 
   // Diagnostic blink test on pin 0
   Serial.println("\n🔍 Running diagnostic test on pin 0...");
@@ -405,30 +405,30 @@ void setup() {
   }
   pcf8575.digitalWrite(EXP_FAN1_PIN, HIGH);       // Fan 1 ON
   pcf8575.digitalWrite(EXP_FAN2_PIN, HIGH);       // Fan 2 ON
-  pcf8575.digitalWrite(EXP_DEHUM_PSU_PIN, HIGH);  // Dehum PSU ON
+  pcf8575.digitalWrite(EXP_COND_PSU_PIN, HIGH);  // Cond PSU ON
   // Heater pin stays LOW (OFF)
-  Serial.println("   ✓ Startup: Fans ON, Dehum PSU ON, Heater OFF");
+  Serial.println("   ✓ Startup: Fans ON, Cond PSU ON, Heater OFF");
 
-  // ── Boot: Activate dehumidifier via servo ──
-  // Power was cut → dehumidifier physical button always resets to OFF.
+  // ── Boot: Activate condenser via servo ──
+  // Power was cut → condenser physical button always resets to OFF.
   // Skip if tank is already full — emergency shutdown will keep everything OFF.
   if (digitalRead(FLOAT_SENSOR_PIN) == LOW) {
-    Serial.println("\n⚠️ Tank FULL at boot — skipping dehumidifier activation");
-    dehumidifierOn = false;
+    Serial.println("\n⚠️ Tank FULL at boot — skipping condenser activation");
+    condenserOn = false;
   } else {
-    Serial.println("\n🔄 Boot servo press: activating dehumidifier...");
-    delay(800);  // Let DEHUM_PSU hardware finish powering up
-    dehumServo.attach(SERVO_PIN);
+    Serial.println("\n🔄 Boot servo press: activating condenser...");
+    delay(800);  // Let COND_PSU hardware finish powering up
+    condServo.attach(SERVO_PIN);
     delay(50);   // Let servo attach settle
-    dehumServo.write(SERVO_PRESS_ANGLE);
+    condServo.write(SERVO_PRESS_ANGLE);
     Serial.printf("   Servo -> %d° (PRESS)\n", SERVO_PRESS_ANGLE);
     delay(500);  // Hold press
-    dehumServo.write(SERVO_REST_ANGLE);
+    condServo.write(SERVO_REST_ANGLE);
     Serial.printf("   Servo -> %d° (REST)\n", SERVO_REST_ANGLE);
     delay(100);
-    dehumServo.detach();
-    dehumidifierOn = true;  // Reflect ON state for DEVSTATE reports and safety logic
-    Serial.println("   ✅ Boot servo press complete — dehumidifier ON");
+    condServo.detach();
+    condenserOn = true;  // Reflect ON state for DEVSTATE reports and safety logic
+    Serial.println("   ✅ Boot servo press complete — condenser ON");
   }
 }
 
@@ -673,17 +673,17 @@ void updateSafetyControl() {
     }
     Serial.println("  ℹ️ Heater NOT restored (controlled by schedule only)");
     
-    // Turn ON dehumidifier via servo (if it was off)
-    if (!dehumidifierOn) {
-      Serial.println("  🔄 Restoring dehumidifier -> ON");
-      dehumServo.attach(SERVO_PIN);
-      dehumServo.write(SERVO_PRESS_ANGLE);
+    // Turn ON condenser via servo (if it was off)
+    if (!condenserOn) {
+      Serial.println("  🔄 Restoring condenser -> ON");
+      condServo.attach(SERVO_PIN);
+      condServo.write(SERVO_PRESS_ANGLE);
       delay(500);
-      dehumServo.write(SERVO_REST_ANGLE);
+      condServo.write(SERVO_REST_ANGLE);
       delay(100);
-      dehumServo.detach();
-      dehumidifierOn = true;
-      Serial.println("  ✅ Dehumidifier restored to ON");
+      condServo.detach();
+      condenserOn = true;
+      Serial.println("  ✅ Condenser restored to ON");
     }
     
     wasFull = false;
@@ -698,7 +698,7 @@ void updateSafetyControl() {
     
     lcd.clear();
     lcd.setCursor(0, 0);
-    lcd.print("FANS+DHM RESTORED");
+    lcd.print("FANS+COND RESTORED");
     lcd.setCursor(0, 1);
     lcd.print("HTR: SCHEDULE ONLY");
     
@@ -732,19 +732,19 @@ void emergencyShutdownAll() {
   }
   Serial.println("   ✓ All PCF8575 pins set to OFF");
   
-  // ALWAYS press servo to toggle dehumidifier OFF (safety critical)
-  // Even if dehumidifierOn is false, press anyway to be safe
-  Serial.printf("   Servo press: dehumidifierOn was %s\n", dehumidifierOn ? "true" : "false");
-  dehumServo.attach(SERVO_PIN);
+  // ALWAYS press servo to toggle condenser OFF (safety critical)
+  // Even if condenserOn is false, press anyway to be safe
+  Serial.printf("   Servo press: condenserOn was %s\n", condenserOn ? "true" : "false");
+  condServo.attach(SERVO_PIN);
   delay(50);  // Let servo attach settle
-  dehumServo.write(SERVO_PRESS_ANGLE);
+  condServo.write(SERVO_PRESS_ANGLE);
   Serial.printf("   Servo -> %d degrees (PRESS)\n", SERVO_PRESS_ANGLE);
   delay(600);  // Hold press longer for reliability
-  dehumServo.write(SERVO_REST_ANGLE);
+  condServo.write(SERVO_REST_ANGLE);
   Serial.printf("   Servo -> %d degrees (REST)\n", SERVO_REST_ANGLE);
   delay(150);
-  dehumServo.detach();
-  dehumidifierOn = false;
+  condServo.detach();
+  condenserOn = false;
   heaterOnUnixTime = 0;  // Reset heater timer on emergency shutdown
   
   Serial.println("   ✅ Emergency shutdown complete");
@@ -1073,9 +1073,9 @@ String createLoRaPacket() {
   uint8_t onLevel = PCF_ACTIVE_LOW ? LOW : HIGH;
   int f1 = (pcf8575.digitalRead(EXP_FAN1_PIN) == onLevel) ? 1 : 0;
   int f2 = (pcf8575.digitalRead(EXP_FAN2_PIN) == onLevel) ? 1 : 0;
-  int dp = (pcf8575.digitalRead(EXP_DEHUM_PSU_PIN) == onLevel) ? 1 : 0;
+  int dp = (pcf8575.digitalRead(EXP_COND_PSU_PIN) == onLevel) ? 1 : 0;
   int ht = (pcf8575.digitalRead(EXP_HEATER_PIN) == onLevel) ? 1 : 0;
-  int dh = dehumidifierOn ? 1 : 0;
+  int dh = condenserOn ? 1 : 0;
 
   char buf[96];
   snprintf(buf, sizeof(buf), "%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%d",
@@ -1166,7 +1166,7 @@ void checkForLoRaCommand() {
 /**
  * Parses and executes a command string.
  * Expected format: "DEVICE:ACTION" where ACTION is ON or OFF
- * Examples: "HEATER:ON", "FAN1:OFF", "DEHUM:ON"
+ * Examples: "HEATER:ON", "FAN1:OFF", "COND:ON"
  */
 bool executeCommand(String cmd) {
   Serial.println("\n⚙️ EXECUTE COMMAND:");
@@ -1189,14 +1189,14 @@ bool executeCommand(String cmd) {
     uint8_t onLevel = PCF_ACTIVE_LOW ? LOW : HIGH;
     bool fan1  = (pcf8575.digitalRead(EXP_FAN1_PIN)       == onLevel);
     bool fan2  = (pcf8575.digitalRead(EXP_FAN2_PIN)       == onLevel);
-    bool dpsu  = (pcf8575.digitalRead(EXP_DEHUM_PSU_PIN)  == onLevel);
+    bool dpsu  = (pcf8575.digitalRead(EXP_COND_PSU_PIN)  == onLevel);
     bool heater = (pcf8575.digitalRead(EXP_HEATER_PIN)     == onLevel);
 
     char stateBuf[128];
     snprintf(stateBuf, sizeof(stateBuf),
-      "DEVSTATE:FAN1=%d,FAN2=%d,DEHUM_PSU=%d,HEATER=%d,DEHUM=%d,TANK=%d",
+      "DEVSTATE:FAN1=%d,FAN2=%d,COND_PSU=%d,HEATER=%d,COND=%d,TANK=%d",
       fan1 ? 1 : 0, fan2 ? 1 : 0, dpsu ? 1 : 0, heater ? 1 : 0,
-      dehumidifierOn ? 1 : 0, isTankFull ? 1 : 0);
+      condenserOn ? 1 : 0, isTankFull ? 1 : 0);
 
     if (loraInitialized) {
       String stateMsg = String(stateBuf);
@@ -1240,7 +1240,7 @@ bool executeCommand(String cmd) {
     Serial.printf("    Checking [%s] vs [%s]... ", deviceMap[i].name, deviceName.c_str());
     if (String(deviceMap[i].name) == deviceName) {
       Serial.println("✓ MATCH!");
-      // Check if device is protected (e.g., dehumidifier when tank full)
+      // Check if device is protected (e.g., condenser when tank full)
       if (deviceMap[i].protectedWhenFull && isTankFull && val == 1) {
         Serial.printf("  ❌ REJECTED: %s cannot be enabled when tank is FULL\n", deviceName.c_str());
         sendCommandFeedback(deviceName, false, "Tank FULL");
@@ -1283,38 +1283,38 @@ bool executeCommand(String cmd) {
       else if (deviceMap[i].type == DT_SERVO) {
         Serial.println("\n🎮 SERVO COMMAND DETECTED:");
         Serial.printf("   Command wants: %s\n", val ? "ON" : "OFF");
-        Serial.printf("   Current state: %s\n", dehumidifierOn ? "ON" : "OFF");
+        Serial.printf("   Current state: %s\n", condenserOn ? "ON" : "OFF");
         Serial.printf("   Servo pin: %d\n", SERVO_PIN);
         
         // Check if already in requested state
-        if ((val == 1 && dehumidifierOn) || (val == 0 && !dehumidifierOn)) {
+        if ((val == 1 && condenserOn) || (val == 0 && !condenserOn)) {
           Serial.println("   ℹ️ Already in requested state - no action needed");
-          sendCommandFeedback(deviceName, true, "Already " + String(dehumidifierOn ? "ON" : "OFF"));
+          sendCommandFeedback(deviceName, true, "Already " + String(condenserOn ? "ON" : "OFF"));
           return true;
         }
         
         // Need to toggle to reach desired state
         Serial.println("   🔄 Toggling servo (pressing button)...");
         Serial.printf("   1. Attaching servo to pin %d\n", SERVO_PIN);
-        dehumServo.attach(SERVO_PIN);
+        condServo.attach(SERVO_PIN);
         delay(50);
         
         Serial.printf("   2. Moving to PRESS angle (%d°)\n", SERVO_PRESS_ANGLE);
-        dehumServo.write(SERVO_PRESS_ANGLE);
+        condServo.write(SERVO_PRESS_ANGLE);
         delay(500);
         
         Serial.printf("   3. Moving to REST angle (%d°)\n", SERVO_REST_ANGLE);
-        dehumServo.write(SERVO_REST_ANGLE);
+        condServo.write(SERVO_REST_ANGLE);
         delay(100);
         
         Serial.println("   4. Detaching servo");
-        dehumServo.detach();
+        condServo.detach();
         
-        dehumidifierOn = !dehumidifierOn;  // State flipped
+        condenserOn = !condenserOn;  // State flipped
         
-        Serial.printf("   ✅ Servo toggle complete. Dehumidifier now: %s\n", 
-                      dehumidifierOn ? "ON" : "OFF");
-        sendCommandFeedback(deviceName, true, dehumidifierOn ? "ON" : "OFF");
+        Serial.printf("   ✅ Servo toggle complete. Condenser now: %s\n", 
+                      condenserOn ? "ON" : "OFF");
+        sendCommandFeedback(deviceName, true, condenserOn ? "ON" : "OFF");
         return true;
       }
     }
@@ -1500,6 +1500,22 @@ void sendCommandFeedback(String device, bool success, String reason) {
 
 // Wrapper to keep PCF8575 polarity in one place with readback verification
 void setExpanderPin(uint8_t pin, bool on) {
+  // Auto-interlock: whenever HEATER turns ON, force FAN2 OFF.
+  if (pin == EXP_HEATER_PIN && on) {
+    uint8_t fan2OffLevel = PCF_ACTIVE_LOW ? HIGH : LOW;
+    pcf8575.digitalWrite(EXP_FAN2_PIN, fan2OffLevel);
+    delay(10);
+    Serial.println("🔒 Heater ON: FAN2 forced OFF");
+  }
+
+  // Restore: whenever HEATER turns OFF, restore FAN2 ON (unless tank is full).
+  if (pin == EXP_HEATER_PIN && !on && !isTankFull) {
+    uint8_t fan2OnLevel = PCF_ACTIVE_LOW ? LOW : HIGH;
+    pcf8575.digitalWrite(EXP_FAN2_PIN, fan2OnLevel);
+    delay(10);
+    Serial.println("🔓 Heater OFF: FAN2 restored ON");
+  }
+
   uint8_t level = on ? (PCF_ACTIVE_LOW ? LOW : HIGH)
                      : (PCF_ACTIVE_LOW ? HIGH : LOW);
   Serial.printf("🔧 setExpanderPin(%d, %s) -> writing %s\n", 
